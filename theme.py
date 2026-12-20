@@ -323,6 +323,12 @@ EXTRA_CSS = """
 .ex-chip.p { background: #FFFBEB; border-color: #FDE68A; color: #78350F !important; }
 .ex-persons { font-size: 13.5px; color: var(--ink); line-height: 1.5; margin: 2px 0 6px 0; white-space: pre-line; }
 [data-testid="stLinkButton"] a { min-height: 49px; border-radius: 10px !important; font-weight: 600; }
+.page-no { font-size: 12px; font-weight: 800; letter-spacing: .08em; color: var(--label); margin: 10px 0 4px 0; text-transform: uppercase; }
+[data-testid="stImage"] img { border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 20px rgba(6,78,59,.12); background: #FFFFFF; }
+.doc-view { background: #FFFFFF; border: 1px solid var(--line); border-radius: 12px; padding: 28px 34px; box-shadow: 0 8px 20px rgba(6,78,59,.10); font-family: 'Noto Serif', Georgia, serif; color: #111827; line-height: 1.6; max-height: 720px; overflow-y: auto; }
+.doc-view p { margin: 0 0 8px 0; color: #111827 !important; }
+.doc-view table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+.doc-view td { border: 1px solid #D1D5DB; padding: 4px 8px; font-size: 14px; }
 .pill-pending { background: #fef3c7; color: #92400e; }
 .pill-done { background: #dcfce7; color: #166534; }
 .fname { font-family: 'Courier New', monospace; font-size: 12.5px; background: #ECFDF5; border: 1px dashed #6EE7B7; color: #064E3B; padding: 6px 10px; border-radius: 10px; word-break: break-all; margin: 4px 0 8px 0; }
