@@ -4,7 +4,7 @@ Axın:
   1. İş icraçısı (və ya Admin) əmr faylını yükləyir -> fayl Google Drive qovluğuna düşür,
      "Main data" vərəqinə "Gözləyir" statuslu sətir əlavə olunur.
   2. Admin "Gözləyən əmrlər" bölməsində məlumatları doldurur -> Sheet yenilənir,
-     Drive-dakı faylın adı avtomatik dəyişir (məs. "Əmr №145 - 20.12.2026 - Məzuniyyət.pdf").
+     Drive-dakı faylın adı avtomatik dəyişir (məs. "145-k - 20.12.2026 - Məzuniyyət.pdf").
   3. Kafedralar yalnız özlərinə aid əmrləri, Dekanlıq isə bütün əmrləri görür və həmin adla endirir.
 """
 import hmac
@@ -27,6 +27,7 @@ st.set_page_config(page_title="Əmrlərin qeydiyyatı", page_icon="📜", layout
 APP_TITLE = "ƏMRLƏRİN QEYDİYYATI"
 APP_SUB = "Elektron əmr portalı"
 ALL_KAFEDRAS = "Bütün kafedralar"
+DEAN_LABEL = "Dekanlıq"   # həmişə defolt seçilir
 OTHER_KIND = "Digər (özüm yazım)"
 ORDER_KINDS = [
     "Məzuniyyət", "Ezamiyyət", "İşə qəbul", "İşdən azad etmə", "Vəzifəyə təyin", "Köçürmə",
@@ -47,7 +48,7 @@ def _secret(section, key, default):
 
 
 DEFAULT_FACULTY = _secret("app", "faculty", "Beynəlxalq münasibətlər və iqtisadiyyat")
-NAME_TEMPLATE = _secret("app", "name_template", "Əmr №{number} - {order_date} - {kind}")
+NAME_TEMPLATE = _secret("app", "name_template", "{number} - {order_date} - {kind}")
 
 ROLE_ADMIN, ROLE_DEAN, ROLE_CLERK, ROLE_KAF = "admin", "dean", "clerk", "kafedra"
 ROLE_LABEL = {ROLE_ADMIN: "Admin", ROLE_DEAN: "Dekanlıq", ROLE_CLERK: "İş icraçısı", ROLE_KAF: "Kafedra"}
@@ -149,13 +150,38 @@ def kafedra_list():
     return [u["kafedra"] for u in load_users() if role_of(u["kafedra"]) == ROLE_KAF]
 
 
+def norm_number(text):
+    """Əmr nömrəsini müqayisə üçün təmizləyir: bütün boşluqlar (öndə, sonda, ortada) və № işarəsi silinir."""
+    return re.sub(r"\s+", "", str(text or "")).replace("№", "").lower()
+
+
+def find_duplicates(number, exclude_file_id=None, exclude_row=None):
+    key = norm_number(number)
+    if not key:
+        return []
+    return [o for o in load_orders() if norm_number(o["number"]) == key
+            and not (exclude_file_id and o["file_id"] == exclude_file_id)
+            and not (exclude_row and o["row"] == exclude_row)]
+
+
+def duplicate_notice(dups):
+    items = "".join(
+        f"<li><b>№ {esc(o['number'])}</b> · {esc(o['order_date'])} · {esc(o['kind'])}"
+        f"{' · ' + esc(', '.join(kafedra_chips(o))) if kafedra_chips(o) else ''}</li>" for o in dups[:5])
+    st.markdown('<div class="notice notice-closed"><div class="card-title">⚠️ Bu nömrəli əmr artıq mövcuddur</div>'
+                f'<div class="card-meta"><ul style="margin:6px 0 0 18px; padding:0">{items}</ul></div></div>',
+                unsafe_allow_html=True)
+
+
+def kafedra_chips(o):
+    return [k for k in o["kafedras"] if norm(k) != norm(DEAN_LABEL)]
+
+
 def visible_orders(user):
     orders = [o for o in load_orders()]
-    if user["role"] in (ROLE_ADMIN, ROLE_DEAN):
+    if user["role"] in (ROLE_ADMIN, ROLE_DEAN, ROLE_CLERK):
         return orders
     done = [o for o in orders if o["status"] == B.STATUS_DONE]
-    if user["role"] == ROLE_CLERK:
-        return done
     targets = {norm(user["kafedra"]), norm(ALL_KAFEDRAS)}
     return [o for o in done if targets & {norm(k) for k in o["kafedras"]}]
 
@@ -264,7 +290,7 @@ def order_card_html(o, show_status=False):
     else:
         title = o["orig_name"] or "Yeni yüklənmiş fayl"
         sub = "Admin tərəfindən məlumatların doldurulması gözlənilir"
-    chips = "".join(f'<span class="ex-chip k">🏛️ {esc(k)}</span>' for k in o["kafedras"])
+    chips = "".join(f'<span class="ex-chip k">🏛️ {esc(k)}</span>' for k in kafedra_chips(o))
     if o["faculty"]:
         chips += f'<span class="ex-chip">🎓 {esc(o["faculty"])}</span>'
     if o["placed_at"]:
@@ -282,13 +308,43 @@ def order_card_html(o, show_status=False):
 
 
 def file_buttons(o, key):
-    c1, c2 = st.columns(2)
     if o["file_id"]:
         fid = o["file_id"]
-        c1.download_button("⬇️ Endir", data=lambda fid=fid: fetch_bytes(fid), file_name=download_name(o),
+        st.download_button("⬇️ Endir", data=lambda fid=fid: fetch_bytes(fid), file_name=download_name(o),
                            key=f"dl_{key}", on_click="ignore", width="stretch")
-    if o["link"]:
-        c2.link_button("🔗 Drive-da aç", o["link"], width="stretch")
+
+
+PDF_TYPES = (".pdf",)
+IMG_TYPES = (".jpg", ".jpeg", ".png")
+
+
+def preview(data, name, key, height=620):
+    """Faylın sayt daxilində ilkin baxışı (PDF və şəkil). Word/Excel üçün baxış yoxdur."""
+    ext = ext_of(name)
+    if ext in PDF_TYPES:
+        try:
+            st.pdf(data, height=height, key=f"pdf_{key}")
+        except Exception:
+            st.info("ℹ️ Bu PDF-ə baxış göstərilə bilmədi. Faylı endirib yoxlaya bilərsiniz.")
+    elif ext in IMG_TYPES:
+        st.image(data, width="stretch")
+    else:
+        st.info("ℹ️ Word/Excel faylları üçün ilkin baxış yoxdur. Faylı endirib yoxlaya bilərsiniz.")
+
+
+def drive_preview(o, key):
+    """Admin üçün: Drive-dakı fayla sayt daxilində baxış (Drive səhifəsi açılmır)."""
+    name = o["orig_name"] or drive_name(o["file_id"])
+    if not o["file_id"]:
+        return
+    if st.toggle("👁️ Fayla bax", key=f"pv_{key}"):
+        try:
+            with st.spinner("Fayl açılır…"):
+                data = fetch_bytes(o["file_id"])
+        except Exception as e:
+            st.error(f"❌ Fayl açılmadı: {e}")
+            return
+        preview(data, name, key)
 
 
 # ---------------- Giriş ----------------
@@ -341,7 +397,7 @@ def header(user):
     elif role == ROLE_DEAN:
         topbar("Dekanlıq paneli", "Bütün əmrlər", "Bütün kafedraların əmrləri, axtarış və toplu endirmə")
     elif role == ROLE_CLERK:
-        topbar("İş icraçısı paneli", "Əmr yükləmə", "Əmr faylını yükləyin — o, avtomatik Google Drive-a yerləşir")
+        topbar("İş icraçısı paneli", "Əmr yükləmə", "Əmr faylını yükləyin və bütün əmrləri izləyin")
     else:
         topbar("Admin paneli", "Əmrlərin idarə olunması",
                "Yüklənmiş əmrlərin məlumatlarını doldurun — fayl adı avtomatik dəyişəcək")
@@ -350,26 +406,44 @@ def header(user):
 # ---------------- Əmr formu (admin) ----------------
 def order_form(o, key, submit_label):
     kafs = kafedra_list()
-    kaf_opts = [ALL_KAFEDRAS] + kafs
+    kaf_opts = [DEAN_LABEL, ALL_KAFEDRAS] + kafs
     extra = [k for k in o["kafedras"] if k not in kaf_opts]
     kaf_opts += extra
     kinds = ORDER_KINDS + [k for k in [o["kind"]] if k and k not in ORDER_KINDS] + [OTHER_KIND]
     with st.form(f"form_{key}", clear_on_submit=False):
-        c1, c2 = st.columns(2)
+        c1, c1b, c2 = st.columns([1.5, 0.6, 1.5], vertical_alignment="bottom")
         number = c1.text_input("Əmrin nömrəsi *", value=o["number"], placeholder="məs. 145/k")
+        search = c1b.form_submit_button("🔎 Axtar", width="stretch")
         d = parse_date(o["order_date"]) or datetime.now(B.BAKU).date()
         odate = c2.date_input("Əmrin verilmə tarixi *", value=d, format="DD.MM.YYYY")
         c3, c4 = st.columns(2)
         kind_idx = kinds.index(o["kind"]) if o["kind"] in kinds else 0
         kind_sel = c3.selectbox("Əmrin növü *", kinds, index=kind_idx)
         kind_other = c4.text_input("Siyahıda yoxdursa, növü yazın", placeholder="«Digər» seçin və burada yazın")
-        kafedras = st.multiselect("Kafedra(lar) *", kaf_opts, default=o["kafedras"],
+        default_kaf = [DEAN_LABEL] + [k for k in o["kafedras"] if k != DEAN_LABEL]
+        kafedras = st.multiselect("Kafedra(lar) *", kaf_opts, default=default_kaf,
                                   placeholder="Əmrin aid olduğu kafedranı seçin")
+        st.caption("ℹ️ Dekanlıq həmişə seçilidir. Admin, Dekanlıq və İş icraçısı bütün əmrləri avtomatik görür.")
         faculty = st.text_input("Fakültə", value=o["faculty"] or DEFAULT_FACULTY)
         persons = st.text_area("Əmrdə olan şəxs və ya şəxslər", value=o["persons"],
                                placeholder="Hər şəxsi yeni sətirdə yazın", height=90)
+        force = st.checkbox("Eyni nömrəli əmr olsa da yadda saxla", key=f"force_{key}")
         go = st.form_submit_button(submit_label, type="primary", width="stretch")
+    number = re.sub(r"\s+", " ", number).strip()
+    dups = find_duplicates(number, exclude_file_id=o.get("file_id") or None, exclude_row=o.get("row") or None)
+    if search:
+        if not number:
+            st.warning("⚠️ Axtarmaq üçün əmrin nömrəsini yazın.")
+        elif dups:
+            duplicate_notice(dups)
+        else:
+            st.success(f"✅ № {number} nömrəli əmr sistemdə yoxdur. Davam edə bilərsiniz.")
+        return None
     if not go:
+        return None
+    if dups and not force:
+        duplicate_notice(dups)
+        st.error("Yadda saxlanılmadı. Nömrəni yoxlayın və ya «Eyni nömrəli əmr olsa da yadda saxla» qutusunu işarələyin.")
         return None
     kind = kind_other.strip() if (kind_sel == OTHER_KIND or kind_other.strip()) else kind_sel
     errors = []
@@ -377,14 +451,14 @@ def order_form(o, key, submit_label):
         errors.append("Əmrin nömrəsini yazın.")
     if not kind or kind == OTHER_KIND:
         errors.append("Əmrin növünü seçin və ya yazın.")
-    if not kafedras:
-        errors.append("Ən azı bir kafedra seçin.")
+    if DEAN_LABEL not in kafedras:
+        kafedras = [DEAN_LABEL] + kafedras
     if errors:
         for e in errors:
             st.error("⚠️ " + e)
         return None
     return {
-        "number": number.strip(), "order_date": odate.strftime("%d.%m.%Y"), "kind": kind,
+        "number": number, "order_date": odate.strftime("%d.%m.%Y"), "kind": kind,
         "kafedra": B.KAFEDRA_SEP.join(kafedras), "faculty": faculty.strip(),
         "persons": "\n".join(x.strip() for x in persons.splitlines() if x.strip()),
     }
@@ -429,64 +503,75 @@ def show_flash():
 
 # ---------------- Yükləmə ----------------
 def upload_tab(user):
-    st.markdown('<div class="info-note">📤 Əmr faylını (PDF, Word, şəkil) seçin və <b>Yüklə</b> düyməsini basın. '
-                'Fayl avtomatik Google Drive qovluğuna yerləşəcək. Admin məlumatları doldurduqdan sonra faylın adı '
-                'avtomatik dəyişəcək və əmr müvafiq kafedralarda görünəcək.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="info-note">📤 Əmr faylını (PDF, Word, şəkil) seçin, aşağıda <b>ilkin baxışda</b> yoxlayın və '
+                '<b>Yüklə</b> düyməsini basın. Fayl avtomatik sistemə yerləşəcək. Admin məlumatları doldurduqdan sonra '
+                'faylın adı avtomatik dəyişəcək və əmr müvafiq kafedralarda görünəcək.</div>', unsafe_allow_html=True)
     fill_now = False
     if user["role"] == ROLE_ADMIN:
         fill_now = st.toggle("Məlumatları elə indi doldur (tək fayl)", key="fill_now")
+    gen = st.session_state.setdefault("up_gen", 0)  # yükləmədən sonra seçimi təmizləmək üçün
+
     if fill_now:
-        up = st.file_uploader("Əmr faylı", type=ALLOWED_TYPES, key="up_single")
+        up = st.file_uploader("Əmr faylı", type=ALLOWED_TYPES, key=f"up_single_{gen}")
+        files = [up] if up is not None else []
+    else:
+        files = st.file_uploader("Əmr fayl(lar)ı", type=ALLOWED_TYPES, accept_multiple_files=True,
+                                 key=f"up_multi_{gen}") or []
+
+    big = [f.name for f in files if f.size > MAX_MB * 1024 * 1024]
+    for name in big:
+        st.error(f"⚠️ {name}: fayl {MAX_MB} MB-dan böyükdür.")
+    files = [f for f in files if f.name not in big]
+
+    if files:
+        st.markdown('<div class="section">👁️ İlkin baxış</div>', unsafe_allow_html=True)
+        if len(files) == 1:
+            preview(files[0].getvalue(), files[0].name, f"up_{gen}_0")
+        else:
+            for i, tab in enumerate(st.tabs([f"📄 {f.name}" for f in files])):
+                with tab:
+                    preview(files[i].getvalue(), files[i].name, f"up_{gen}_{i}")
+
+    if fill_now:
         fields = order_form({**{c: "" for c in B.COLS}, "kafedras": [], "row": 0}, "newfull",
                             "📤 Yüklə və yadda saxla")
-        if fields is not None:
-            if up is None:
-                st.error("⚠️ Əvvəlcə faylı seçin.")
-                return
-            data = up.getvalue()
-            if len(data) > MAX_MB * 1024 * 1024:
-                st.error(f"⚠️ Fayl {MAX_MB} MB-dan böyükdür.")
-                return
-            name = build_file_name({**fields, "orig_name": up.name})
-            try:
-                with st.spinner("Yüklənir…"):
-                    db.upload(data, up.name, up.type, user["kafedra"], fields=fields, final_name=name)
-            except Exception as e:
-                st.error(f"❌ Yükləmə alınmadı: {e}")
-                return
-            refresh()
-            st.session_state["flash"] = f"✅ Yükləndi və yadda saxlanıldı: {name}"
-            st.session_state.pop("up_single", None)
-            st.rerun()
-        return
-
-    with st.form("upload_form", clear_on_submit=True):
-        files = st.file_uploader("Əmr fayl(lar)ı", type=ALLOWED_TYPES, accept_multiple_files=True)
-        go = st.form_submit_button("📤 Yüklə", type="primary", width="stretch")
-    if go:
-        if not files:
-            st.warning("⚠️ Zəhmət olmasa, ən azı bir fayl seçin.")
+        if fields is None:
             return
-        ok, bad = [], []
-        with st.spinner("Fayllar Google Drive-a yüklənir…"):
-            for f in files:
-                data = f.getvalue()
-                if len(data) > MAX_MB * 1024 * 1024:
-                    bad.append(f"{f.name} ({MAX_MB} MB-dan böyük)")
-                    continue
-                try:
-                    db.upload(data, f.name, f.type, user["kafedra"])
-                    ok.append(f.name)
-                except Exception as e:
-                    bad.append(f"{f.name}: {e}")
+        if not files:
+            st.error("⚠️ Əvvəlcə faylı seçin.")
+            return
+        up = files[0]
+        name = build_file_name({**fields, "orig_name": up.name})
+        try:
+            with st.spinner("Yüklənir…"):
+                db.upload(up.getvalue(), up.name, up.type, user["kafedra"], fields=fields, final_name=name)
+        except Exception as e:
+            st.error(f"❌ Yükləmə alınmadı: {e}")
+            return
         refresh()
-        if ok and not bad:
-            st.session_state["flash"] = f"✅ {len(ok)} fayl yükləndi: " + ", ".join(ok)
-            st.rerun()
-        if ok:
-            st.success(f"✅ {len(ok)} fayl yükləndi: " + ", ".join(ok))
-        for b in bad:
-            st.error("❌ " + b)
+        st.session_state["up_gen"] = gen + 1
+        st.session_state["flash"] = f"✅ Yükləndi və yadda saxlanıldı: {name}"
+        st.rerun()
+
+    if not st.button("📤 Yüklə", type="primary", width="stretch", disabled=not files, key="up_go"):
+        return
+    ok, bad = [], []
+    with st.spinner("Fayllar yüklənir…"):
+        for f in files:
+            try:
+                db.upload(f.getvalue(), f.name, f.type, user["kafedra"])
+                ok.append(f.name)
+            except Exception as e:
+                bad.append(f"{f.name}: {e}")
+    refresh()
+    if ok and not bad:
+        st.session_state["up_gen"] = gen + 1
+        st.session_state["flash"] = f"✅ {len(ok)} fayl yükləndi: " + ", ".join(ok)
+        st.rerun()
+    if ok:
+        st.success(f"✅ {len(ok)} fayl yükləndi: " + ", ".join(ok))
+    for b in bad:
+        st.error("❌ " + b)
 
 
 def my_uploads_tab(user):
@@ -515,6 +600,7 @@ def pending_tab():
         label = f"🆕 {o['orig_name'] or 'Fayl'}  ·  {o['placed_at']}" + (f"  ·  {o['uploader']}" if o["uploader"] else "")
         with st.expander(label, expanded=(i == 0)):
             file_buttons(o, f"p_{key}")
+            drive_preview(o, f"p_{key}")
             fields = order_form(o, f"p_{key}", "💾 Yadda saxla və faylın adını dəyiş")
             st.markdown(f'<div class="fname">Yeni ad şablonu: {esc(template_hint())}{esc(ext_of(o["orig_name"]))}</div>',
                         unsafe_allow_html=True)
@@ -525,8 +611,9 @@ def pending_tab():
 
 # ---------------- Siyahı (hamı) ----------------
 def orders_tab(user, admin_tools=False):
+    full_view = user["role"] in (ROLE_ADMIN, ROLE_DEAN, ROLE_CLERK)
     orders = visible_orders(user)
-    if user["role"] in (ROLE_ADMIN, ROLE_DEAN):
+    if full_view:
         orders = [o for o in orders if o["status"] == B.STATUS_DONE]
     orders.sort(key=sort_key, reverse=True)
 
@@ -539,8 +626,8 @@ def orders_tab(user, admin_tools=False):
     tiles = [(len(orders), "Cəmi əmr"),
              (sum((parse_date(o["order_date"]) or date.min).year == this_year for o in orders), "Bu il"),
              (len(kinds_all), "Əmr növü")]
-    if user["role"] in (ROLE_ADMIN, ROLE_DEAN):
-        tiles.append((len({k for o in orders for k in o["kafedras"]}), "Kafedra"))
+    if full_view:
+        tiles.append((len({k for o in orders for k in kafedra_chips(o)}), "Kafedra"))
     stat_tiles(tiles)
 
     # Filtrlər
@@ -551,7 +638,7 @@ def orders_tab(user, admin_tools=False):
     years = sorted({d.year for d in (parse_date(o["order_date"]) for o in orders) if d}, reverse=True)
     year = c3.selectbox("İl", ["Hamısı"] + years, key=f"{pre}_y")
     kaf_sel = []
-    if user["role"] in (ROLE_ADMIN, ROLE_DEAN):
+    if full_view:
         kaf_sel = st.multiselect("Kafedra", [ALL_KAFEDRAS] + kafedra_list(), key=f"{pre}_kf", placeholder="Hamısı")
 
     ql = q.strip().lower()
@@ -624,10 +711,12 @@ def main():
         with t3:
             orders_tab(user, admin_tools=True)
     elif role == ROLE_CLERK:
-        t1, t2 = st.tabs(["📤 Əmr yüklə", "🗂️ Yüklədiklərim"])
+        t1, t2, t3 = st.tabs(["📤 Əmr yüklə", "📚 Bütün əmrlər", "🗂️ Yüklədiklərim"])
         with t1:
             upload_tab(user)
         with t2:
+            orders_tab(user)
+        with t3:
             my_uploads_tab(user)
     else:
         orders_tab(user)
