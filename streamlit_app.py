@@ -314,37 +314,88 @@ def file_buttons(o, key):
                            key=f"dl_{key}", on_click="ignore", width="stretch")
 
 
-PDF_TYPES = (".pdf",)
-IMG_TYPES = (".jpg", ".jpeg", ".png")
+MAX_PREVIEW_PAGES = 15
 
 
-def preview(data, name, key, height=620):
-    """Faylın sayt daxilində ilkin baxışı (PDF və şəkil). Word/Excel üçün baxış yoxdur."""
+@st.cache_data(show_spinner=False, max_entries=30)
+def pdf_pages(data, max_pages=MAX_PREVIEW_PAGES):
+    """PDF səhifələrini şəkilə çevirir: istənilən brauzerdə (telefonda da) açılır."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(data)
+    total = len(doc)
+    out = []
+    for i in range(min(total, max_pages)):
+        img = doc[i].render(scale=1.6).to_pil()
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=85)
+        out.append(buf.getvalue())
+    return out, total
+
+
+@st.cache_data(show_spinner=False, max_entries=30)
+def docx_html(data):
+    import docx
+    d = docx.Document(io.BytesIO(data))
+    parts = []
+    for p in d.paragraphs:
+        t = p.text.strip()
+        if not t:
+            continue
+        style = (p.style.name or "").lower() if p.style is not None else ""
+        bold = style.startswith("heading") or style.startswith("title") or all(r.bold for r in p.runs if r.text.strip())
+        parts.append(f"<p>{'<b>' + esc(t) + '</b>' if bold else esc(t)}</p>")
+    for tbl in d.tables:
+        rows = "".join("<tr>" + "".join(f"<td>{esc(c.text)}</td>" for c in r.cells) + "</tr>" for r in tbl.rows)
+        parts.append(f"<table>{rows}</table>")
+    return "".join(parts)
+
+
+def preview(data, name, key):
+    """Faylın sayt daxilində ilkin baxışı: PDF (səhifələr şəkil kimi), şəkil, Word (.docx), Excel."""
     ext = ext_of(name)
-    if ext in PDF_TYPES:
-        try:
-            st.pdf(data, height=height, key=f"pdf_{key}")
-        except Exception:
-            st.info("ℹ️ Bu PDF-ə baxış göstərilə bilmədi. Faylı endirib yoxlaya bilərsiniz.")
-    elif ext in IMG_TYPES:
-        st.image(data, width="stretch")
-    else:
-        st.info("ℹ️ Word/Excel faylları üçün ilkin baxış yoxdur. Faylı endirib yoxlaya bilərsiniz.")
+    try:
+        if ext == ".pdf":
+            pages, total = pdf_pages(data)
+            if not pages:
+                st.info("ℹ️ PDF boşdur.")
+            for i, img in enumerate(pages, start=1):
+                st.markdown(f'<div class="page-no">Səhifə {i} / {total}</div>', unsafe_allow_html=True)
+                st.image(img, width="stretch")
+            if total > len(pages):
+                st.caption(f"Yalnız ilk {len(pages)} səhifə göstərilir. Qalanını görmək üçün faylı endirin.")
+        elif ext in (".jpg", ".jpeg", ".png"):
+            st.image(data, width="stretch")
+        elif ext == ".docx":
+            html = docx_html(data)
+            st.markdown(f'<div class="doc-view">{html or "<i>Mətn tapılmadı</i>"}</div>', unsafe_allow_html=True)
+        elif ext in (".xlsx", ".xls"):
+            import pandas as pd
+            sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None)
+            for sname, df in sheets.items():
+                st.caption(f"Vərəq: {sname}")
+                st.dataframe(df.fillna(""), hide_index=True, width="stretch")
+        else:
+            st.info("ℹ️ Köhnə .doc formatı üçün baxış yoxdur. Faylı endirib açın və ya PDF/DOCX kimi yükləyin.")
+    except Exception as e:
+        st.warning(f"⚠️ Baxış göstərilə bilmədi ({e}). Faylı endirib yoxlaya bilərsiniz.")
 
 
-def drive_preview(o, key):
-    """Admin üçün: Drive-dakı fayla sayt daxilində baxış (Drive səhifəsi açılmır)."""
-    name = o["orig_name"] or drive_name(o["file_id"])
+def view_toggle(o, key, label="👁️ Bax"):
+    """Hər kəs üçün: fayl saytın içində açılır (Drive səhifəsi açılmır)."""
     if not o["file_id"]:
         return
-    if st.toggle("👁️ Fayla bax", key=f"pv_{key}"):
+    if st.toggle(label, key=f"pv_{key}"):
         try:
             with st.spinner("Fayl açılır…"):
                 data = fetch_bytes(o["file_id"])
         except Exception as e:
             st.error(f"❌ Fayl açılmadı: {e}")
             return
-        preview(data, name, key)
+        preview(data, o["orig_name"] or download_name(o), key)
+
+
+def drive_preview(o, key):
+    view_toggle(o, key, "👁️ Fayla bax")
 
 
 # ---------------- Giriş ----------------
@@ -671,6 +722,7 @@ def orders_tab(user, admin_tools=False):
         key = f"{pre}_{o['file_id'] or o['row']}"
         st.markdown(order_card_html(o), unsafe_allow_html=True)
         file_buttons(o, key)
+        view_toggle(o, key)
         if admin_tools:
             with st.expander("✏️ Redaktə et"):
                 fields = order_form(o, f"e_{key}", "💾 Yadda saxla")
