@@ -535,7 +535,7 @@ def order_form(o, key, submit_label):
     extra = [k for k in o["kafedras"] if k not in kaf_opts]
     kaf_opts += extra
     kinds = ORDER_KINDS + [k for k in [o["kind"]] if k and k not in ORDER_KINDS] + [OTHER_KIND]
-    with st.form(f"form_{key}", clear_on_submit=False):
+    with st.form(f"form_{key}", clear_on_submit=False, enter_to_submit=False):
         c1, c1b, c2 = st.columns([1.2, 0.75, 1.3], vertical_alignment="bottom")
         number = c1.text_input("Əmrin nömrəsi *", value=o["number"], placeholder="məs. 145/k")
         search = c1b.form_submit_button("🔎 Axtar", width="stretch")
@@ -699,6 +699,8 @@ def upload_tab(user):
     refresh()
     if ok and not bad:
         st.session_state["up_gen"] = gen + 1
+        if user["role"] == ROLE_ADMIN:
+            st.session_state["nav_admin_next"] = "pending"
         st.session_state["flash"] = f"✅ {len(ok)} fayl yükləndi: " + ", ".join(ok)
         st.rerun()
     if ok:
@@ -819,27 +821,85 @@ def orders_tab(user, admin_tools=False):
         empty_box("Filtrə uyğun əmr tapılmadı.", "🔍")
         return
 
+    mode = st.segmented_control("📂 Bölmələr", GROUP_MODES, default=GROUP_MODES[0], required=True,
+                                key=f"{pre}_grp", width="stretch")
+    groups = group_orders(res, mode)
+    open_all = bool(ql or kinds or kaf_sel or year != "Hamısı") or len(groups) == 1
+    for gi, (gname, items) in enumerate(groups):
+        if mode == GROUP_FLAT:
+            render_order_list(items, f"{pre}_g{gi}", admin_tools)
+            continue
+        with st.expander(f"📂 {gname}  ·  {len(items)} əmr", expanded=open_all):
+            render_order_list(items, f"{pre}_g{gi}", admin_tools)
+
+
+GROUP_KIND, GROUP_KAF, GROUP_MONTH, GROUP_FLAT = "Növə görə", "Kafedraya görə", "Aya görə", "Siyahı"
+GROUP_MODES = [GROUP_KIND, GROUP_KAF, GROUP_MONTH, GROUP_FLAT]
+AZ_MONTH_NAMES = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "İyun", "İyul", "Avqust", "Sentyabr", "Oktyabr",
+                  "Noyabr", "Dekabr"]
+
+
+def group_orders(orders, mode):
+    """Əmrləri bölmələrə ayırır. Sıra: ən çox əmri olan bölmə (növ/kafedra) və ya ən yeni ay əvvəldə."""
+    if mode == GROUP_FLAT:
+        return [("", orders)]
+    buckets = OrderedDict()
+    for o in orders:
+        if mode == GROUP_KIND:
+            names = [o["kind"] or "Növ göstərilməyib"]
+        elif mode == GROUP_KAF:
+            names = kafedra_chips(o) or ["Yalnız Dekanlıq"]
+        else:
+            d = parse_date(o["order_date"])
+            names = [f"{AZ_MONTH_NAMES[d.month - 1]} {d.year}" if d else "Tarixsiz"]
+        for n in names:
+            buckets.setdefault(n, []).append(o)
+    items = list(buckets.items())
+    if mode == GROUP_MONTH:
+        return items  # əmrlər artıq tarixə görə sıralanıb: aylar da yenidən köhnəyə gedir
+    if mode == GROUP_KAF:
+        items.sort(key=lambda kv: (kv[0] != ALL_KAFEDRAS, -len(kv[1]), kv[0]))
+    else:
+        items.sort(key=lambda kv: (-len(kv[1]), kv[0]))
+    return items
+
+
+def render_order_list(items, pre, admin_tools):
     limit_key = f"{pre}_lim"
     limit = st.session_state.get(limit_key, PAGE_SIZE)
-    for o in res[:limit]:
+    for o in items[:limit]:
         key = f"{pre}_{o['file_id'] or o['row']}"
         st.markdown(order_card_html(o), unsafe_allow_html=True)
         file_buttons(o, key)
         view_toggle(o, key)
-        if admin_tools:
-            with st.expander("✏️ Redaktə et"):
+        if admin_tools and st.toggle("✏️ Redaktə et", key=f"edit_{key}"):
+            with st.container(border=True):
                 fields = order_form(o, f"e_{key}", "💾 Yadda saxla")
                 if fields is not None:
                     save_order(o, fields)
                 delete_block(o, f"e_{key}")
         st.markdown('<div style="height:10px"></div>', unsafe_allow_html=True)
-    if len(res) > limit:
-        if st.button(f"⬇️ Daha çox göstər ({len(res) - limit} qalıb)", width="stretch", key=f"{pre}_more"):
+    if len(items) > limit:
+        if st.button(f"⬇️ Daha çox göstər ({len(items) - limit} qalıb)", width="stretch", key=f"{pre}_more"):
             st.session_state[limit_key] = limit + PAGE_SIZE
             st.rerun()
 
 
 # ---------------- Əsas ----------------
+def nav(key, pages):
+    """Bölmə seçimi. Tab-lardan fərqli olaraq Enter/yenilənmə zamanı seçilmiş bölmə yerində qalır."""
+    nxt = st.session_state.pop(f"{key}_next", None)
+    if nxt in pages:
+        st.session_state[key] = nxt
+    if st.session_state.get(key) not in pages:
+        st.session_state[key] = next(iter(pages))
+    choice = st.segmented_control("Bölmə", list(pages), format_func=lambda k: pages[k], key=key, required=True,
+                                  label_visibility="collapsed", width="stretch")
+    st.markdown('<div style="height:6px"></div>', unsafe_allow_html=True)
+    return choice or next(iter(pages))
+
+
+
 def main():
     st.markdown(theme_css(), unsafe_allow_html=True)
     user = st.session_state.get("user")
@@ -858,20 +918,21 @@ def main():
     role = user["role"]
     if role == ROLE_ADMIN:
         n_pending = sum(o["status"] == B.STATUS_PENDING for o in orders)
-        t1, t2, t3 = st.tabs([f"⏳ Gözləyən əmrlər ({n_pending})", "📤 Əmr yüklə", "📚 Bütün əmrlər"])
-        with t1:
+        page = nav("nav_admin", {"pending": f"⏳ Gözləyən əmrlər ({n_pending})", "upload": "📤 Əmr yüklə",
+                                 "all": "📚 Bütün əmrlər"})
+        if page == "pending":
             pending_tab()
-        with t2:
+        elif page == "upload":
             upload_tab(user)
-        with t3:
+        else:
             orders_tab(user, admin_tools=True)
     elif role == ROLE_CLERK:
-        t1, t2, t3 = st.tabs(["📤 Əmr yüklə", "📚 Bütün əmrlər", "🗂️ Yüklədiklərim"])
-        with t1:
+        page = nav("nav_clerk", {"upload": "📤 Əmr yüklə", "all": "📚 Bütün əmrlər", "mine": "🗂️ Yüklədiklərim"})
+        if page == "upload":
             upload_tab(user)
-        with t2:
+        elif page == "all":
             orders_tab(user)
-        with t3:
+        else:
             my_uploads_tab(user)
     else:
         orders_tab(user)
