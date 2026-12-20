@@ -215,10 +215,29 @@ _CASE_SUFFIX = re.compile(r"(?:yə|ya|nə|na|nı|ni|nu|nü|ə)$")
 _STOP = {"bakı", "dövlət", "universiteti", "universitetinin", "azərbaycan", "respublikası", "beynəlxalq", "fakültəsinin"}
 
 
+SIGN_RE = re.compile(r"(?:^|\n)\s*(?:Rektor|Prorektor|Dekan|Direktor|Rəhbər|Sədr|Baş\s+direktor|"
+                     r"Rektor\s+əvəzi|Rektoru|İmza)\b", re.I | re.U)
+BASIS_RE = re.compile(r"(?:^|\n)\s*Əsas\s*:", re.U)
+
+
+def body_of(text):
+    """Əmrin əsas hissəsi: başlıqdan sonra, "Əsas:" və imza (Rektor ... möhür) hissəsindən əvvəl.
+    Sonda imzalayan şəxsin adı şəxslər siyahısına düşmür."""
+    t = TITLE_RE.search(text[:4000])
+    start = t.end() if t else 0
+    end = len(text)
+    for rx in (BASIS_RE, SIGN_RE):
+        for m in rx.finditer(text, start):
+            if m.start() > start + 50:
+                end = min(end, m.start())
+                break
+    return text[start:end]
+
+
 def find_persons(text):
     """Əvvəl "Soyad Ad Ata oğlu/qızı", sonra vəzifə sözündən sonra gələn adlar (əcnəbi adlar üçün)."""
     out = []
-    flat = re.sub(r"\s+", " ", text)
+    flat = re.sub(r"\s+", " ", body_of(text))
     for m in PERSON_RE.finditer(flat):
         sur, first, father, suffix = m.groups()
         full = " ".join([sur, first] + ([father] if father else []) + [suffix])
