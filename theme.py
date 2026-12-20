@@ -329,6 +329,9 @@ EXTRA_CSS = """
 .doc-view p { margin: 0 0 8px 0; color: #111827 !important; }
 .doc-view table { border-collapse: collapse; width: 100%; margin: 10px 0; }
 .doc-view td { border: 1px solid #D1D5DB; padding: 4px 8px; font-size: 14px; }
+.auto-box { background: linear-gradient(135deg, #ECFDF5, #D1FAE5); border: 1px solid #6EE7B7; border-left: 5px solid #059669; color: #064E3B; border-radius: 12px; padding: 10px 14px; font-size: 14px; margin-bottom: 10px; }
+.auto-box.off { background: #FFFBEB; border-color: #FDE68A; border-left-color: #D97706; color: #78350F; }
+.auto-box b { color: inherit; }
 .pill-pending { background: #fef3c7; color: #92400e; }
 .pill-done { background: #dcfce7; color: #166534; }
 .fname { font-family: 'Courier New', monospace; font-size: 12.5px; background: #ECFDF5; border: 1px dashed #6EE7B7; color: #064E3B; padding: 6px 10px; border-radius: 10px; word-break: break-all; margin: 4px 0 8px 0; }
