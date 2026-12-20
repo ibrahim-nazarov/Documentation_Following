@@ -50,6 +50,12 @@ def _lower(text):
     return text.replace("İ", "i").replace("I", "ı").lower()
 
 
+def _looks_garbled(text):
+    """Skanerin öz (keyfiyyətsiz) mətn qatı: Azərbaycan mətnində "ə" çox olur, burada demək olar yoxdur."""
+    letters = len(re.findall(r"[^\W\d_]", text))
+    return letters > 200 and text.lower().count("ə") / letters < 0.01
+
+
 def ocr_available():
     return shutil.which("tesseract") is not None
 
@@ -69,7 +75,7 @@ def text_of(data, name, max_pages=4):
         doc = pdfium.PdfDocument(data)
         n = min(len(doc), max_pages)
         text = "\n".join(doc[i].get_textpage().get_text_range() for i in range(n))
-        if len(re.sub(r"\s", "", text)) >= 40:
+        if len(re.sub(r"\s", "", text)) >= 40 and not _looks_garbled(text):
             return text, "text"
         if not ocr_available():
             return "", ""
@@ -87,6 +93,60 @@ def text_of(data, name, max_pages=4):
         from PIL import Image
         return _ocr_images([Image.open(io.BytesIO(data)).convert("L")]), "ocr"
     return "", ""
+
+
+TITLE_RE = re.compile(r"^\s*([^\"“”«»'\n].{6,140}?\bhaqq[ıi]nda)\s*$", re.M | re.U)
+FULL_NUMBER_RE = re.compile(r"\b(\d{1,2}-\d{1,3}-\d{1,3}/\d{1,2}-\d{1,2}[A-ZƏ]{1,2}-\d{1,4}/20\d\d)\b")
+FILE_CORE_RE = re.compile(r"(\d{1,2}\s*-\s*\d{1,2}\s*[A-Za-zƏə]{1,2})\s*-\s*(\d{1,4})")
+FILE_DATE_RE = re.compile(r"\b([0-3]\d)[._-]([01]\d)[._-](20\d\d)\b")
+
+
+def find_title(text):
+    """Əmrin başlığı ("... haqqında"): növ kimi istifadə olunur."""
+    for m in TITLE_RE.finditer(text[:4000]):
+        t = re.sub(r"\s+", " ", m.group(1)).strip(" .:-")
+        if len(t.split()) >= 2:
+            return t[0].upper() + t[1:]
+    return ""
+
+
+def header_of(text):
+    """Başlığa qədər olan hissə (nömrə və tarix burada olur, "Əsas" sətrindəki başqa əmrin nömrəsi yox)."""
+    m = TITLE_RE.search(text[:4000])
+    return text[: m.start()] if m else text[:1200]
+
+
+def number_from_filename(name):
+    m = FILE_CORE_RE.search(name or "")
+    if not m:
+        return ""
+    return re.sub(r"\s+", "", m.group(1)).upper().replace("Ə", "Ə") + "-" + m.group(2)
+
+
+def date_from_filename(name):
+    m = FILE_DATE_RE.search(name or "")
+    if not m:
+        return None
+    try:
+        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def complete_number(core, known_numbers, year):
+    """Fayl adındakı qısa nömrəni (məs. 3-1D-237) əvvəlki əmrlərə baxaraq tam formaya salır:
+    3-25-45/3-1D-237/2026. Tapılmasa, qısa nömrə olduğu kimi qalır."""
+    if not core:
+        return "", False
+    series = core.rsplit("-", 1)[0]
+    pat = re.compile(r"^(.*/)?" + re.escape(series) + r"-\d+(/\d{4})?$", re.I)
+    for n in known_numbers:  # ən yenidən köhnəyə
+        m = pat.match(re.sub(r"\s+", "", n))
+        if m:
+            prefix = m.group(1) or ""
+            suffix = f"/{year}" if (m.group(2) and year) else (m.group(2) or "")
+            return prefix + core + suffix, True
+    return core, False
 
 
 def find_number(text):
@@ -147,32 +207,56 @@ def find_kafedras(text, kafedras):
     return found
 
 
+ROLE_WORDS = (r"doktorant[ıi]?|dissertant[ıi]?|magistrant[ıi]?|tələbəsi|tələbə|müəllimi|baş\s+müəllimi|dosenti|"
+              r"professoru|assistenti|laborant[ıi]|əməkdaşı|işçisi|müdiri|dekanı|metodisti|tyutoru|kuratoru|"
+              r"inspektoru|katibi|mütəxəssisi|direktoru|rəhbəri")
+ROLE_PERSON_RE = re.compile(rf"\b(?:{ROLE_WORDS})\s+((?:[{_UP}][{_LO}A-Za-z'’-]+\s+){{1,4}}[{_UP}][{_LO}A-Za-z'’-]+)", re.U)
+_CASE_SUFFIX = re.compile(r"(?:yə|ya|nə|na|nı|ni|nu|nü|ə)$")
+_STOP = {"bakı", "dövlət", "universiteti", "universitetinin", "azərbaycan", "respublikası", "beynəlxalq", "fakültəsinin"}
+
+
 def find_persons(text):
-    out, seen = [], set()
-    for m in PERSON_RE.finditer(re.sub(r"[ \t]+", " ", text)):
+    """Əvvəl "Soyad Ad Ata oğlu/qızı", sonra vəzifə sözündən sonra gələn adlar (əcnəbi adlar üçün)."""
+    out = []
+    flat = re.sub(r"\s+", " ", text)
+    for m in PERSON_RE.finditer(flat):
         sur, first, father, suffix = m.groups()
-        parts = [sur, first] + ([father] if father else []) + [suffix]
-        full = " ".join(parts)
-        key = (sur.lower()[:5], first.lower())
-        if key not in seen:
-            seen.add(key)
+        full = " ".join([sur, first] + ([father] if father else []) + [suffix])
+        if full not in out:
+            out.append(full)
+    for m in ROLE_PERSON_RE.finditer(flat):
+        words = m.group(1).split()
+        if any(w.lower() in _STOP for w in words):
+            continue
+        if len(words[-1]) > 4:
+            words[-1] = _CASE_SUFFIX.sub("", words[-1])
+        full = " ".join(words)
+        if not any(p.lower().startswith(full.lower()) or full.lower().startswith(p.lower()) for p in out):
             out.append(full)
     return out
 
 
 def extract(data, name, kinds, kafedras):
-    """Fayldan təkliflər: {"number", "order_date" (date), "kind", "kafedras", "persons", "source"}."""
+    """Fayldan təkliflər. "number_core" fayl adından gələn qısa nömrədir (tətbiq onu tam formaya salır)."""
     try:
         text, source = text_of(data, name)
     except Exception:
         text, source = "", ""
+    file_date = date_from_filename(name)
+    file_core = number_from_filename(name)
     if not text.strip():
-        return {"source": source or "none"}
+        return {"source": source or "none", "order_date": file_date, "number_core": file_core}
+    head = header_of(text)
+    full = FULL_NUMBER_RE.search(re.sub(r"\s+", "", head))
+    number = full.group(1) if full else ""
+    if not number and not file_core:
+        number = find_number(head)
     return {
         "source": source,
-        "number": find_number(text),
-        "order_date": find_date(text),
-        "kind": find_kind(text, kinds),
+        "number": number,
+        "number_core": "" if number else file_core,
+        "order_date": file_date or find_date(head),
+        "kind": find_title(text) or find_kind(text, kinds),
         "kafedras": find_kafedras(text, kafedras),
         "persons": find_persons(text),
     }
