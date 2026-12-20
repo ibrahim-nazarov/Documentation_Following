@@ -19,6 +19,7 @@ from html import escape
 import streamlit as st
 
 import backend as B
+import extractor as X
 from theme import theme_css
 
 st.set_page_config(page_title="Əmrlərin qeydiyyatı", page_icon="📜", layout="wide")
@@ -38,6 +39,7 @@ ORDER_KINDS = [
 ALLOWED_TYPES = ["pdf", "doc", "docx", "jpg", "jpeg", "png", "xls", "xlsx"]
 MAX_MB = 25
 PAGE_SIZE = 20
+AUTO_READ_FIRST = 3   # gözləyən əmrlərdən ilk neçəsi avtomatik oxunur (qalanı düymə ilə)
 
 
 def _secret(section, key, default):
@@ -385,17 +387,18 @@ def view_toggle(o, key, label="👁️ Bax"):
     if not o["file_id"]:
         return
     if st.toggle(label, key=f"pv_{key}"):
-        try:
-            with st.spinner("Fayl açılır…"):
-                data = fetch_bytes(o["file_id"])
-        except Exception as e:
-            st.error(f"❌ Fayl açılmadı: {e}")
-            return
+        file_view(o, key, height=560)
+
+
+def file_view(o, key, height=700):
+    try:
+        with st.spinner("Fayl açılır…"):
+            data = fetch_bytes(o["file_id"])
+    except Exception as e:
+        st.error(f"❌ Fayl açılmadı: {e}")
+        return
+    with st.container(height=height, border=True):
         preview(data, o["orig_name"] or download_name(o), key)
-
-
-def drive_preview(o, key):
-    view_toggle(o, key, "👁️ Fayla bax")
 
 
 # ---------------- Giriş ----------------
@@ -455,6 +458,77 @@ def header(user):
 
 
 # ---------------- Əmr formu (admin) ----------------
+@st.cache_data(show_spinner=False, max_entries=60, ttl=6 * 3600)
+def _extract_cached(data, name, kafs):
+    return X.extract(data, name, ORDER_KINDS, list(kafs))
+
+
+def suggest_for_bytes(data, name, kafs):
+    sug = dict(_extract_cached(data, name, kafs))
+    if not sug.get("number") and sug.get("number_core"):
+        # Fayl adındakı qısa nömrə (3-1D-237) əvvəlki əmrlərə əsasən tam formaya salınır
+        known = [o["number"] for o in sorted(load_orders(), key=lambda o: o["row"], reverse=True) if o["number"]]
+        year = sug["order_date"].year if sug.get("order_date") else datetime.now(B.BAKU).year
+        number, guessed = X.complete_number(sug["number_core"], known, year)
+        sug["number"], sug["number_guess"] = number, True
+    return sug
+
+
+def suggest_for_order(o):
+    if not o["file_id"]:
+        return {}
+    try:
+        data = fetch_bytes(o["file_id"])
+    except Exception:
+        return {}
+    return suggest_for_bytes(data, o["orig_name"] or download_name(o), tuple(kafedra_list()))
+
+
+def apply_suggestion(o, sug):
+    """Boş sahələri fayldan tapılan məlumatla doldurur (admin yazdığı heç vaxt dəyişmir)."""
+    o = dict(o)
+    if sug.get("number") and not o["number"]:
+        o["number"] = sug["number"]
+    if sug.get("order_date") and not o["order_date"]:
+        o["order_date"] = sug["order_date"].strftime("%d.%m.%Y")
+    if sug.get("kind") and not o["kind"]:
+        o["kind"] = sug["kind"]
+    if sug.get("kafedras") and not [k for k in o["kafedras"] if k != DEAN_LABEL]:
+        o["kafedras"] = [DEAN_LABEL] + sug["kafedras"]
+    if sug.get("persons") and not o["persons"]:
+        o["persons"] = "\n".join(sug["persons"])
+    return o
+
+
+def suggestion_banner(sug):
+    if not sug:
+        return
+    if sug.get("source") in ("none", "") and not (sug.get("number") or sug.get("order_date")):
+        msg = ("Fayldan mətn oxunmadı (skan şəkil və ya köhnə .doc). Məlumatları əllə doldurun."
+               if X.ocr_available() or sug.get("source") == "none" else
+               "Bu skan faylı oxumaq üçün serverdə OCR yoxdur. Məlumatları əllə doldurun.")
+        st.markdown(f'<div class="auto-box off">✍️ {esc(msg)}</div>', unsafe_allow_html=True)
+        return
+    found = []
+    if sug.get("number"):
+        found.append("nömrə (fayl adından, mütləq yoxlayın)" if sug.get("number_guess") else "nömrə")
+    if sug.get("order_date"):
+        found.append("tarix")
+    if sug.get("kind"):
+        found.append("növ")
+    if sug.get("kafedras"):
+        found.append(f"{len(sug['kafedras'])} kafedra")
+    if sug.get("persons"):
+        found.append(f"{len(sug['persons'])} şəxs")
+    src = " (skan mətn tanıma ilə)" if sug.get("source") == "ocr" else ""
+    if found:
+        st.markdown(f'<div class="auto-box">🤖 <b>Avtomatik dolduruldu{src}:</b> {esc(", ".join(found))}. '
+                    'Yoxlayın, lazım olsa düzəldin və <b>Təsdiqlə</b> düyməsini basın.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="auto-box off">✍️ Fayl oxundu, amma uyğun məlumat tapılmadı. Əllə doldurun.</div>',
+                    unsafe_allow_html=True)
+
+
 def order_form(o, key, submit_label):
     kafs = kafedra_list()
     kaf_opts = [DEAN_LABEL, ALL_KAFEDRAS] + kafs
@@ -462,12 +536,12 @@ def order_form(o, key, submit_label):
     kaf_opts += extra
     kinds = ORDER_KINDS + [k for k in [o["kind"]] if k and k not in ORDER_KINDS] + [OTHER_KIND]
     with st.form(f"form_{key}", clear_on_submit=False):
-        c1, c1b, c2 = st.columns([1.5, 0.6, 1.5], vertical_alignment="bottom")
+        c1, c1b, c2 = st.columns([1.2, 0.75, 1.3], vertical_alignment="bottom")
         number = c1.text_input("Əmrin nömrəsi *", value=o["number"], placeholder="məs. 145/k")
         search = c1b.form_submit_button("🔎 Axtar", width="stretch")
         d = parse_date(o["order_date"]) or datetime.now(B.BAKU).date()
         odate = c2.date_input("Əmrin verilmə tarixi *", value=d, format="DD.MM.YYYY")
-        c3, c4 = st.columns(2)
+        c3, c4 = st.columns([1.7, 1])
         kind_idx = kinds.index(o["kind"]) if o["kind"] in kinds else 0
         kind_sel = c3.selectbox("Əmrin növü *", kinds, index=kind_idx)
         kind_other = c4.text_input("Siyahıda yoxdursa, növü yazın", placeholder="«Digər» seçin və burada yazın")
@@ -491,6 +565,8 @@ def order_form(o, key, submit_label):
             st.success(f"✅ № {number} nömrəli əmr sistemdə yoxdur. Davam edə bilərsiniz.")
         return None
     if not go:
+        if dups:
+            duplicate_notice(dups)
         return None
     if dups and not force:
         duplicate_notice(dups)
@@ -559,7 +635,7 @@ def upload_tab(user):
                 'faylın adı avtomatik dəyişəcək və əmr müvafiq kafedralarda görünəcək.</div>', unsafe_allow_html=True)
     fill_now = False
     if user["role"] == ROLE_ADMIN:
-        fill_now = st.toggle("Məlumatları elə indi doldur (tək fayl)", key="fill_now")
+        fill_now = st.toggle("Məlumatları elə indi doldur (tək fayl, avtomatik oxunur)", key="fill_now")
     gen = st.session_state.setdefault("up_gen", 0)  # yükləmədən sonra seçimi təmizləmək üçün
 
     if fill_now:
@@ -575,17 +651,23 @@ def upload_tab(user):
     files = [f for f in files if f.name not in big]
 
     if files:
-        st.markdown('<div class="section">👁️ İlkin baxış</div>', unsafe_allow_html=True)
-        if len(files) == 1:
-            preview(files[0].getvalue(), files[0].name, f"up_{gen}_0")
-        else:
-            for i, tab in enumerate(st.tabs([f"📄 {f.name}" for f in files])):
-                with tab:
-                    preview(files[i].getvalue(), files[i].name, f"up_{gen}_{i}")
+        with st.expander(f"👁️ İlkin baxış ({len(files)} fayl)", expanded=False):
+            if len(files) == 1:
+                with st.container(height=520, border=False):
+                    preview(files[0].getvalue(), files[0].name, f"up_{gen}_0")
+            else:
+                for i, tab in enumerate(st.tabs([f"📄 {f.name}" for f in files])):
+                    with tab, st.container(height=520, border=False):
+                        preview(files[i].getvalue(), files[i].name, f"up_{gen}_{i}")
 
     if fill_now:
-        fields = order_form({**{c: "" for c in B.COLS}, "kafedras": [], "row": 0}, "newfull",
-                            "📤 Yüklə və yadda saxla")
+        blank = {**{c: "" for c in B.COLS}, "kafedras": [], "row": 0}
+        sug = {}
+        if files:
+            with st.spinner("🤖 Fayl oxunur və məlumatlar axtarılır…"):
+                sug = suggest_for_bytes(files[0].getvalue(), files[0].name, tuple(kafedra_list()))
+            suggestion_banner(sug)
+        fields = order_form(apply_suggestion(blank, sug), "newfull", "📤 Təsdiqlə və yüklə")
         if fields is None:
             return
         if not files:
@@ -650,14 +732,35 @@ def pending_tab():
         key = o["file_id"] or f"r{o['row']}"
         label = f"🆕 {o['orig_name'] or 'Fayl'}  ·  {o['placed_at']}" + (f"  ·  {o['uploader']}" if o["uploader"] else "")
         with st.expander(label, expanded=(i == 0)):
-            file_buttons(o, f"p_{key}")
-            drive_preview(o, f"p_{key}")
-            fields = order_form(o, f"p_{key}", "💾 Yadda saxla və faylın adını dəyiş")
-            st.markdown(f'<div class="fname">Yeni ad şablonu: {esc(template_hint())}{esc(ext_of(o["orig_name"]))}</div>',
-                        unsafe_allow_html=True)
+            t1, t2, t3 = st.columns([2, 1, 0.8], vertical_alignment="center")
+            show = t1.toggle("👁️ Faylı yanda göstər", value=True, key=f"side_{key}")
+            with t2:
+                file_buttons(o, f"p_{key}")
+            with t3:
+                delete_block(o, f"p_{key}")
+            sug = {}
+            if i < AUTO_READ_FIRST or st.session_state.get(f"auto_{key}"):
+                with st.spinner("🤖 Fayl oxunur və məlumatlar axtarılır…"):
+                    sug = suggest_for_order(o)
+            elif o["file_id"]:
+                if st.button("🤖 Fayldan avtomatik oxu", key=f"autobtn_{key}"):
+                    st.session_state[f"auto_{key}"] = True
+                    st.rerun()
+            filled = apply_suggestion(o, sug)
+            if show and o["file_id"]:
+                left, right = st.columns([1, 1.05], gap="medium")
+            else:
+                left, right = st.container(), None
+            with left:
+                suggestion_banner(sug)
+                fields = order_form(filled, f"p_{key}", "✅ Təsdiqlə və faylın adını dəyiş")
+                st.markdown(f'<div class="fname">Yeni ad şablonu: {esc(template_hint())}{esc(ext_of(o["orig_name"]))}</div>',
+                            unsafe_allow_html=True)
+            if right is not None:
+                with right:
+                    file_view(o, f"p_{key}", height=760)
             if fields is not None:
                 save_order(o, fields)
-            delete_block(o, f"p_{key}")
 
 
 # ---------------- Siyahı (hamı) ----------------
